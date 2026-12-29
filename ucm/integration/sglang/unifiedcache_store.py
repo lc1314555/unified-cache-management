@@ -40,6 +40,7 @@ class UnifiedCacheStore(HiCacheStorage):
         if storage_config is None:
             raise ValueError("storage_config must be provided for UnifiedCacheStore.")
 
+        self._ensure_profile_hooks()
         self.storage_config = storage_config
         self.connector: Optional[SglangUcmConnector] = None
         self.store = None
@@ -49,6 +50,64 @@ class UnifiedCacheStore(HiCacheStorage):
 
         if isinstance(context, HostKVCache):
             self.register_mem_pool_host(context)
+
+    @staticmethod
+    def _ensure_profile_hooks():
+        """An earlier import finder can bypass the .pth trigger in workers."""
+        import os
+
+        if os.getenv("UCM_LOOKUP_PROFILE") != "1" or os.getenv(
+            "ENABLE_UCM_PATCH", ""
+        ).lower() not in ("1", "true", "yes", "on"):
+            return
+
+        import importlib.metadata
+        import sys
+
+        log = logging.getLogger(__name__)
+        try:
+            from ucm.integration.sglang.patch import cache_logging
+
+            version = importlib.metadata.version("sglang")
+            expected = os.getenv("UCM_SGLANG_VERSION", version)
+            if expected != version:
+                log.warning(
+                    "Skipping HiCache logging: expected SGLang %s, found %s",
+                    expected,
+                    version,
+                )
+                return
+
+            def status():
+                hooks = {}
+                for module, owner, method in (
+                    ("managers.schedule_batch", "ScheduleBatch", "prepare_for_extend"),
+                    (
+                        "mem_cache.hybrid_cache.hybrid_cache_controller",
+                        "HybridCacheController",
+                        "allocate_storage_hit",
+                    ),
+                ):
+                    cls = getattr(sys.modules.get("sglang.srt." + module), owner, None)
+                    if cls is not None:
+                        hooks[method] = getattr(
+                            getattr(cls, method, None), "_ucm_hicache_logging", False
+                        )
+                return hooks
+
+            before = status()
+            if not before or not all(before.values()):
+                cache_logging.install_hicache_logging(version)
+            cache_logging.logger.info(
+                "[UCMHook] pid=%d sglang=%s before=%s after=%s source=%s",
+                os.getpid(),
+                version,
+                before,
+                status(),
+                cache_logging.__file__,
+            )
+        except Exception:
+            log.exception("Failed to enable HiCache profiling at store initialization")
 
     def _ensure_initialized(self) -> SglangUcmConnector:
         if self.connector is None or self.mem_pool_host is None:

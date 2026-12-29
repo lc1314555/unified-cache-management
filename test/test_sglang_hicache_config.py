@@ -170,6 +170,32 @@ class HiCacheConfigTest(unittest.TestCase):
             _record_interface_duration=lambda fn: fn,
         )
 
+    def test_profile_hooks_when_sglang_import_trigger_was_bypassed(self):
+        module = self.store_with_metrics()
+        batch = types.SimpleNamespace(prepare_for_extend=types.SimpleNamespace())
+        hook = Mock()
+        hook.install_hicache_logging.side_effect = lambda version: setattr(
+            batch.prepare_for_extend, "_ucm_hicache_logging", True
+        )
+        hook.__file__ = "cache_logging.py"
+        modules = {
+            "ucm.integration.sglang.patch": types.SimpleNamespace(cache_logging=hook),
+            "sglang.srt.managers.schedule_batch": types.SimpleNamespace(
+                ScheduleBatch=batch
+            ),
+        }
+        with (
+            patch.dict("sys.modules", modules),
+            patch("importlib.metadata.version", return_value="1.0.0"),
+            patch.dict(os.environ, {"UCM_LOOKUP_PROFILE": "1"}, clear=True),
+        ):
+            module.UnifiedCacheStore(object())
+            hook.install_hicache_logging.assert_not_called()
+            os.environ["ENABLE_UCM_PATCH"] = "1"
+            module.UnifiedCacheStore(object())
+            module.UnifiedCacheStore(object())
+            hook.install_hicache_logging.assert_called_once_with("1.0.0")
+
     def test_metrics_register_before_store_construction(self):
         events = []
         launch = {"enable_metrics": True, "metrics_config_path": "/metrics.yaml"}
