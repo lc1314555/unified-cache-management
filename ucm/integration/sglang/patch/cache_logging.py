@@ -4,6 +4,7 @@ import importlib
 import re
 import sys
 from functools import wraps
+from weakref import WeakKeyDictionary
 
 from wrapt import register_post_import_hook
 
@@ -12,7 +13,7 @@ from ucm.logger import init_logger
 logger = init_logger(__name__)
 
 
-def _log_cache_match(req, ranks, device, external, host=None):
+def _log_cache_match(req, ranks, device, external, host=None, lookup=None):
     # Chunked prefill may revisit the request after KV has moved into HBM.
     if getattr(req, "_ucm_cache_match_logged", False):
         return
@@ -24,6 +25,13 @@ def _log_cache_match(req, ranks, device, external, host=None):
     if host is not None:
         message += " hit_host_tokens=%d"
         values += (host,)
+        if hasattr(req, "storage_hit_length"):
+            op, local, agreed = lookup or ("NA", "NA", "NA")
+            message += (
+                " lookup_op=%s local_lookup_tokens=%s lookup_hit_tokens=%s"
+                " storage_hit_length=%d"
+            )
+            values += (op, local, agreed, req.storage_hit_length)
     req._ucm_cache_match_logged = True
     logger.info(message, *values)
 
@@ -194,17 +202,25 @@ def _wrap_hicache_extend(original):
         if connector is None or not _should_log_cache_match(controller, connector):
             return result
         ranks = _hicache_log_ranks(controller, connector)
+        lookups = getattr(controller, "_ucm_lookup_hits", None)
         for req in getattr(self, "reqs", ()):
             # After prefetch, HiCache splits the usable prefix into three tiers.
             if not getattr(req, "_cache_breakdown_computed", True):
                 continue
             try:
+                handle = getattr(req, "cache_request_handle", None)
+                lookup = (
+                    lookups.pop(handle, None)
+                    if lookups is not None and handle is not None
+                    else None
+                )
                 _log_cache_match(
                     req,
                     ranks,
                     req.cached_tokens_device,
                     req.cached_tokens_storage,
                     req.cached_tokens_host,
+                    lookup=lookup,
                 )
             except (AttributeError, TypeError):
                 logger.warning_once(
@@ -215,7 +231,7 @@ def _wrap_hicache_extend(original):
     return prepare_for_extend
 
 
-def _wrap_hicache_prefetch(original, event, release):
+def _wrap_hicache_prefetch(original, event, release, *, is_lookup=False):
     @wraps(original)
     def prefetch(self, operation, *args, **kwargs):
         connector = _get_ucm_connector(self)
@@ -233,26 +249,163 @@ def _wrap_hicache_prefetch(original, event, release):
         )
         token = connector.request_log_context.set((prefix, controller_logs_traceback))
         try:
-            return original(self, operation, *args, **kwargs)
+            result = original(self, operation, *args, **kwargs)
+            if (
+                is_lookup
+                and getattr(operation, "handle", None) is not None
+                and not getattr(operation, "assume_stored", False)
+                and isinstance(result, tuple)
+                and len(result) == 2
+            ):
+                # A cancelled or failed query can still enter the collective with zero.
+                try:
+                    if _should_log_cache_match(self, connector):
+                        operation._ucm_local_lookup_tokens = result[1]
+                except (AttributeError, TypeError):
+                    logger.warning_once("HiCache lookup attribution unavailable.")
+            return result
         finally:
             connector.request_log_context.reset(token)
 
     return prefetch
 
 
+def _wrap_hicache_sync(original):
+    @wraps(original)
+    def sync(self, operation, storage_hit_count):
+        agreed = original(self, operation, storage_hit_count)
+        local = getattr(operation, "_ucm_local_lookup_tokens", None)
+        if local is not None:
+            # Host allocation can truncate the count later. Keep the last real
+            # query per attempt, without retaining cancelled request handles.
+            try:
+                if not hasattr(self, "_ucm_lookup_hits"):
+                    self._ucm_lookup_hits = WeakKeyDictionary()
+                self._ucm_lookup_hits[operation.handle] = (
+                    operation.id,
+                    local,
+                    agreed,
+                )
+            except (AttributeError, TypeError):
+                logger.warning_once("HiCache lookup attribution unavailable.")
+        return agreed
+
+    return sync
+
+
+def _profile_hicache(original, method):
+    from time import monotonic, perf_counter
+
+    @wraps(original)
+    def profiled(self, *args, **kwargs):
+        operation = args[0] if args else kwargs.get("operation", kwargs.get("info"))
+        controller = getattr(self, "cache_controller", self)
+        connector = _get_ucm_connector(controller)
+        if connector is None or operation is None:
+            return original(self, *args, **kwargs)
+
+        op = getattr(operation, "operation", operation)
+        details = {}
+        token = None
+        if method == "_storage_hit_query":
+            details["reuse"] = getattr(op, "assume_stored", False)
+            created = getattr(op, "start_time", None)
+            if isinstance(created, (int, float)):
+                details["age_ms"] = round((monotonic() - created) * 1000, 3)
+            token = connector.lookup_profile.set(details)
+        elif method == "allocate_storage_hit":
+            details["partial"] = kwargs.get("allow_partial")
+            details["requested"] = (
+                args[1] if len(args) > 1 else kwargs.get("hit_tokens")
+            )
+            evict = kwargs.get("evict_host")
+            if evict is not None:
+
+                def timed_evict(*a, **kw):
+                    start = perf_counter()
+                    freed = evict(*a, **kw)
+                    details["evict_ms"] = round((perf_counter() - start) * 1000, 3)
+                    details["freed"] = freed
+                    return freed
+
+                kwargs["evict_host"] = timed_evict
+            try:
+                details["free_before"] = self.mem_pool_host.available_size()
+            except Exception:
+                details["free_before"] = "NA"
+        start = perf_counter()
+        ok = False
+        try:
+            result = original(self, *args, **kwargs)
+            ok = True
+            return result
+        finally:
+            elapsed = (perf_counter() - start) * 1000
+            if token is not None:
+                connector.lookup_profile.reset(token)
+            try:
+                if not ok:
+                    details["exception"] = True
+                elif method == "_storage_hit_query":
+                    details["local_tokens"] = result[1]
+                elif method == "_sync_prefetch_hit_query":
+                    details["agreed_tokens"] = result
+                elif method == "allocate_storage_hit":
+                    details["allocated"] = result[1] if result[0] is not None else 0
+                elif method == "_alloc_prefetch_aux_staging":
+                    details["aux_ok"] = result
+                elif method == "_page_transfer":
+                    details["requested_pages"] = len(op.hash_value)
+                    details["local_kv_pages"] = result
+                elif method == "_page_backup":
+                    details["requested_pages"] = len(op.hash_value)
+                    details["completed_tokens"] = op.completed_tokens
+                    details["kv_writer"] = not self.backup_skip
+                elif method == "_finish_backup_ack":
+                    details["requested_tokens"] = kwargs.get("requested_tokens")
+                    details["agreed_tokens"] = kwargs.get("agreed_tokens")
+                logger.info(
+                    "[UCMHiCache] req=%s op=%s tp=%s pp=%s stage=%s ms=%.3f details=%s",
+                    getattr(op, "request_id", "-"),
+                    getattr(op, "id", "-"),
+                    connector.tp_rank,
+                    connector.pp_rank,
+                    method,
+                    elapsed,
+                    details,
+                )
+            except Exception:
+                logger.warning_once("HiCache profiling unavailable for %s", method)
+
+    return profiled
+
+
 def install_hicache_logging(version: str) -> None:
+    import os
+
+    profile = os.getenv("UCM_LOOKUP_PROFILE") == "1"
     match = re.match(r"(\d+)\.(\d+)\.(\d+)", version)
     release = tuple(map(int, match.groups())) if match else ()
 
-    def patch(cls, method, event=None):
+    def patch(cls, method, event=None, *, timing_only=False):
         # Inherited methods are already wrapped on the base controller.
         original = vars(cls).get(method)
         if original is None or getattr(original, "_ucm_hicache_logging", False):
             return
-        if event is None:
+        if timing_only:
+            wrapped = original
+        elif method == "_sync_prefetch_hit_query":
+            wrapped = _wrap_hicache_sync(original)
+        elif event is None:
             wrapped = _wrap_hicache_extend(original)
         else:
-            wrapped = _wrap_hicache_prefetch(original, event, release)
+            wrapped = _wrap_hicache_prefetch(
+                original, event, release, is_lookup=method == "_storage_hit_query"
+            )
+        if profile and method != "prepare_for_extend":
+            # Hybrid invokes the base KV transfer before loading sidecars.
+            if method != "_page_transfer" or cls.__name__ == "HiCacheController":
+                wrapped = _profile_hicache(wrapped, method)
         wrapped._ucm_hicache_logging = True
         setattr(cls, method, wrapped)
 
@@ -262,7 +415,15 @@ def install_hicache_logging(version: str) -> None:
                 cls = getattr(module, name, None)
                 if cls is not None:
                     patch(cls, "_storage_hit_query", "[CacheLookup] lookup_failed")
+                    patch(cls, "_sync_prefetch_hit_query")
                     patch(cls, "_page_transfer", "[CacheLoad] load_failed")
+                    if profile:
+                        patch(cls, "allocate_storage_hit", timing_only=True)
+                        patch(cls, "_page_backup", timing_only=True)
+            tree = getattr(module, "UnifiedRadixCache", None)
+            if profile and tree is not None:
+                patch(tree, "_alloc_prefetch_aux_staging", timing_only=True)
+                patch(tree, "_finish_backup_ack", timing_only=True)
             batch = getattr(module, "ScheduleBatch", None)
             if batch is not None:
                 patch(batch, "prepare_for_extend")
@@ -272,6 +433,8 @@ def install_hicache_logging(version: str) -> None:
                 module.__name__,
             )
 
+    if profile:
+        register_post_import_hook(on_import, "sglang.srt.mem_cache.unified_radix_cache")
     # The opt-in entry point may run before the scheduler is imported.
     for path in (
         "sglang.srt.managers.schedule_batch",

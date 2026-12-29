@@ -4,8 +4,10 @@ import logging
 import sys
 import types
 from contextvars import ContextVar
+from dataclasses import dataclass
 from functools import wraps
 from unittest.mock import Mock
+from weakref import WeakKeyDictionary
 
 import pytest
 from common.sglang_utils import load_source, metrics_module
@@ -260,24 +262,50 @@ def test_missing_wrapper_skips_install(setup_patch, caplog):
 
 @pytest.fixture
 def hicache_hooks(caplog, monkeypatch, request):
+    monkeypatch.setenv(
+        "UCM_LOOKUP_PROFILE", "1" if getattr(request, "param", None) == "1.0.0" else "0"
+    )
+
     class Batch(types.SimpleNamespace):
         def prepare_for_extend(self):
             return self.reqs
 
-    class Controller(types.SimpleNamespace):
+    class HiCacheController(types.SimpleNamespace):
         def _page_transfer(self, operation):
             return operation.read()
 
-    class Hybrid(Controller):
+    class Tree(types.SimpleNamespace):
+        def _finish_backup_ack(self, operation, *, requested_tokens, agreed_tokens):
+            return agreed_tokens
+
+        def _alloc_prefetch_aux_staging(self, info, hit_tokens):
+            return False
+
+    class Hybrid(HiCacheController):
+        def _page_backup(self, operation):
+            operation.completed_tokens = 32
+
+        def allocate_storage_hit(
+            self, operation, hit_tokens, *, allow_partial, evict_host
+        ):
+            evict_host(hit_tokens)
+            return None, hit_tokens
+
         def _storage_hit_query(self, operation, pp_rank=None):
             return operation.lookup(pp_rank)
 
+        def _sync_prefetch_hit_query(self, operation, storage_hit_count):
+            return min(storage_hit_count, 128)
+
     modules = {
+        "sglang.srt.mem_cache.unified_radix_cache": types.SimpleNamespace(
+            UnifiedRadixCache=Tree
+        ),
         "sglang.srt.managers.schedule_batch": types.SimpleNamespace(
             ScheduleBatch=Batch
         ),
         "sglang.srt.managers.cache_controller": types.SimpleNamespace(
-            HiCacheController=Controller
+            HiCacheController=HiCacheController
         ),
         "sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller": types.SimpleNamespace(
             HybridCacheController=Hybrid
@@ -286,6 +314,7 @@ def hicache_hooks(caplog, monkeypatch, request):
     mod = load_source(
         "ucm/integration/sglang/patch/cache_logging.py",
         sys=sys,
+        WeakKeyDictionary=WeakKeyDictionary,
         register_post_import_hook=lambda hook, path: hook(modules[path]),
     )
     caplog.set_level(logging.INFO, logger=mod.logger.name)
@@ -314,8 +343,68 @@ def hicache_hooks(caplog, monkeypatch, request):
         storage_config=config,
         storage_backend=types.SimpleNamespace(connector=connector),
     )
-    batch = Batch(tree_cache=types.SimpleNamespace(cache_controller=controller))
+    batch = Batch(tree_cache=Tree(cache_controller=controller))
     return version, controller, batch
+
+
+@pytest.mark.parametrize("hicache_hooks", ["1.0.0"], indirect=True)
+def test_profile_load_and_short_backup(hicache_hooks, caplog):
+    _, controller, batch = hicache_hooks
+    controller.backup_skip = False
+    op = types.SimpleNamespace(
+        id=12, request_id="r", hash_value=["a", "b"], read=lambda: 1
+    )
+    assert controller._page_transfer(op) == 1
+    assert "'local_kv_pages': 1" in caplog.text
+    assert not batch.tree_cache._alloc_prefetch_aux_staging(
+        info=types.SimpleNamespace(operation=op), hit_tokens=64
+    )
+    assert "'aux_ok': False" in caplog.text
+    controller._page_backup(op)
+    assert "'completed_tokens': 32" in caplog.text
+    assert (
+        batch.tree_cache._finish_backup_ack(op, requested_tokens=64, agreed_tokens=32)
+        == 32
+    )
+    assert "'requested_tokens': 64, 'agreed_tokens': 32" in caplog.text
+
+
+@pytest.mark.parametrize("hicache_hooks", ["1.0.0"], indirect=True)
+def test_profile_lookup_and_failed_allocation(hicache_hooks, caplog, monkeypatch):
+    _, controller, _ = hicache_hooks
+    connector = controller.storage_backend.connector
+    connector.store.lookup_on_prefix.return_value = 1
+    storage = types.ModuleType("sglang.srt.mem_cache.hicache_storage")
+    storage.PoolHitPolicy = types.SimpleNamespace(
+        ALL_PAGES="all", TRAILING_PAGES="tail"
+    )
+    storage.PoolTransferResult = lambda pages, hits, restorable: pages
+    monkeypatch.setitem(sys.modules, storage.__name__, storage)
+    connector.pool_components["swa"] = [(connector.store, 16)]
+    connector.store.lookup.return_value = [True, False]
+    pool = types.SimpleNamespace(name="swa", hit_policy="tail", keys=[None])
+    op = types.SimpleNamespace(
+        id=7,
+        request_id="r",
+        lookup=lambda _: ([], connector.batch_exists_v2(["a", "b"], [pool])),
+    )
+    assert controller._storage_hit_query(op) == ([], 1)
+    assert connector.lookup_profile.get() is None
+    assert "'v2_ms':" in caplog.text and "'store_ms':" in caplog.text
+    assert "'common_pages': 1" in caplog.text
+    controller.mem_pool_host = Mock()
+    controller.mem_pool_host.available_size.return_value = 8
+    evict = Mock(return_value=0)
+    assert controller.allocate_storage_hit(
+        op, 32, allow_partial=False, evict_host=evict
+    ) == (None, 32)
+    evict.assert_called_once_with(32)
+    assert "'freed': 0" in caplog.text and "'allocated': 0" in caplog.text
+    assert caplog.text.count("stage=allocate_storage_hit") == 1
+    connector.store.lookup_on_prefix.side_effect = RuntimeError("failed")
+    with pytest.raises(RuntimeError, match="failed"):
+        controller._storage_hit_query(op)
+    assert connector.lookup_profile.get() is None
 
 
 @pytest.mark.parametrize(
@@ -351,6 +440,43 @@ def test_hicache_match_logging(hicache_hooks, caplog, skip):
         "[dp_rank=1 attn_dp_rank=2 tp_rank=0] [CacheMatch] request_id=r "
         "total_tokens=200 hit_hbm_tokens=64 hit_external_tokens=16 hit_host_tokens=32"
     ]
+
+
+@pytest.mark.parametrize("local, agreed", [(192, 128), (0, 0), (None, "NA")])
+def test_lookup_before_host_allocation(hicache_hooks, caplog, local, agreed):
+    _, controller, batch = hicache_hooks
+
+    @dataclass(frozen=True)
+    class Handle:
+        rid: str
+        attempt_id: int
+
+    handle = Handle("r", 1)
+    if local is not None:
+        for i, reuse in enumerate((False, True)):
+            op = types.SimpleNamespace(
+                handle=handle,
+                request_id="r",
+                id=i,
+                assume_stored=reuse,
+                lookup=lambda rank: ([], 64 if reuse else local),
+            )
+            _, count = controller._storage_hit_query(op)
+            controller._sync_prefetch_hit_query(op, count)
+    batch.reqs = [
+        types.SimpleNamespace(
+            rid="r",
+            cache_request_handle=handle,
+            origin_input_ids=range(200),
+            cached_tokens_device=0,
+            cached_tokens_storage=0,
+            cached_tokens_host=0,
+            storage_hit_length=0,
+        )
+    ]
+    batch.prepare_for_extend()
+    assert f"lookup_hit_tokens={agreed} storage_hit_length=0" in caplog.text
+    assert "hit_external_tokens=0" in caplog.text
 
 
 @pytest.mark.parametrize(

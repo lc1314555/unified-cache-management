@@ -3,6 +3,7 @@
 import hashlib
 import logging
 import re
+import time
 from contextlib import ExitStack
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -271,6 +272,7 @@ class SglangUcmConnector:
         self.store = store
         # A connector may serve concurrent prefetch operations.
         self.request_log_context = ContextVar("hicache_request", default=None)
+        self.lookup_profile = ContextVar("hicache_lookup_profile", default=None)
         self.metrics_enabled = False
         self.mem_pool_host = mem_pool_host
         self.storage_backends = storage_backends
@@ -692,6 +694,16 @@ class SglangUcmConnector:
         return [True] * len(keys)
 
     def batch_exists_v2(self, keys, pool_transfers=None, extra_info=None):
+        trace = self.lookup_profile.get()
+        if trace is None:
+            return self._batch_exists_v2(keys, pool_transfers, extra_info)
+        start = time.perf_counter()
+        try:
+            return self._batch_exists_v2(keys, pool_transfers, extra_info)
+        finally:
+            trace["v2_ms"] = round((time.perf_counter() - start) * 1000, 3)
+
+    def _batch_exists_v2(self, keys, pool_transfers, extra_info):
         from sglang.srt.mem_cache.hicache_storage import (
             PoolHitPolicy,
             PoolTransferResult,
@@ -699,11 +711,18 @@ class SglangUcmConnector:
 
         # Some hybrid layouts (notably DeepSeek V4) use a logical KV anchor;
         # all physical payloads live in v2 pools in that case.
+        trace = self.lookup_profile.get()
+        if trace is not None:
+            trace["pages"] = len(keys)
+            start = time.perf_counter()
         kv_pages = (
             len(keys)
             if getattr(self.mem_pool_host, "kv_buffer", None) is None
             else self.batch_exists(keys, extra_info)
         )
+        if trace is not None:
+            trace["kv_ms"] = round((time.perf_counter() - start) * 1000, 3)
+            trace["kv_pages"] = kv_pages
         hit_counts = {"kv": kv_pages} if kv_pages else {}
         # Retain every valid stop point: a trailing state window can make a
         # shorter prefix restorable even when a longer one is not.
@@ -717,13 +736,22 @@ class SglangUcmConnector:
                 if components is None:
                     raise ValueError(f"Unregistered UCM hybrid pool: {transfer.name}")
                 store, _ = components[0]
+                if trace is not None:
+                    start = time.perf_counter()
+                    stage = {"policy": str(transfer.hit_policy)}
+                    trace.setdefault("pools", {})[str(transfer.name)] = stage
                 trailing_keys = list(transfer.keys or [])
+                encoded = [
+                    self._component_key(key, transfer.name, 0)
+                    for key in keys[:kv_pages]
+                ]
+                if trace is not None:
+                    encoded_at = time.perf_counter()
+                    stage["encode_ms"] = round((encoded_at - start) * 1000, 3)
                 if transfer.hit_policy == PoolHitPolicy.ALL_PAGES:
-                    encoded = [
-                        self._component_key(key, transfer.name, 0)
-                        for key in keys[:kv_pages]
-                    ]
                     boundary = store.lookup_on_prefix(encoded) + 1
+                    if trace is not None:
+                        returned = time.perf_counter()
                     pool_restorable = list(range(1, boundary + 1))
                 elif transfer.hit_policy == PoolHitPolicy.TRAILING_PAGES:
                     # Trailing pools are sparse: an object marks a candidate
@@ -732,14 +760,13 @@ class SglangUcmConnector:
                     # candidate, so all legal trailing windows can be validated in
                     # one request. Placeholder values carry only the window size
                     # and are never storage keys.
-                    encoded = [
-                        self._component_key(key, transfer.name, 0)
-                        for key in keys[:kv_pages]
-                    ]
+                    values = store.lookup(encoded)
+                    if trace is not None:
+                        returned = time.perf_counter()
                     trailing = max(1, len(trailing_keys))
                     pool_restorable = []
                     boundary = 0
-                    page_exists = [bool(value) for value in store.lookup(encoded)]
+                    page_exists = [bool(value) for value in values]
                     for prefix_len in range(kv_pages, 0, -1):
                         window_start = max(0, prefix_len - trailing)
                         if not all(page_exists[window_start:prefix_len]):
@@ -768,6 +795,13 @@ class SglangUcmConnector:
                 hit_counts[transfer.name] = boundary
             allowed = set(pool_restorable)
             restorable = [value for value in restorable if value in allowed]
+            if trace is not None:
+                stage.update(
+                    store_ms=round((returned - encoded_at) * 1000, 3),
+                    fold_ms=round((time.perf_counter() - returned) * 1000, 3),
+                    hit_pages=boundary,
+                    common_pages=restorable[-1] if restorable else 0,
+                )
         final_pages = restorable[-1] if restorable else 0
         return PoolTransferResult(final_pages, hit_counts, restorable)
 
@@ -973,14 +1007,26 @@ class SglangUcmConnector:
             return len(keys)
 
         try:
+            trace = self.lookup_profile.get()
+            if trace is not None:
+                start = time.perf_counter()
             encoded_keys = self._encode_keys(self._get_physical_keys(keys))
-            return (
-                min(
-                    store.lookup_on_prefix(encoded_keys)
-                    for store in self._primary_stores()
-                )
-                + 1
-            )
+            if trace is not None:
+                trace["kv_encode_ms"] = round((time.perf_counter() - start) * 1000, 3)
+                trace["kv_stores"] = []
+            hits = []
+            for store in self._primary_stores():
+                if trace is not None:
+                    start = time.perf_counter()
+                hits.append(store.lookup_on_prefix(encoded_keys) + 1)
+                if trace is not None:
+                    trace["kv_stores"].append(
+                        dict(
+                            hit_pages=hits[-1],
+                            store_ms=round((time.perf_counter() - start) * 1000, 3),
+                        )
+                    )
+            return min(hits)
         except Exception as exc:
             prefix, controller_logs_traceback = self.request_log_context.get(
                 ("UnifiedCache lookup failed", False)
